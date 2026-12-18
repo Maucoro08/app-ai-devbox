@@ -1,0 +1,242 @@
+# tool-ide: configuración por defecto (plantilla).
+# `tool-ide.sh init` la copia como tool-ide.config.yaml en cada proyecto; ahí se edita a mano.
+# Después de editar: ./tool-ide.sh update   (regenera el Dockerfile)   y   ./tool-ide.sh run
+#
+# Estructura:
+#   name, base_image   proyecto e imagen base
+#   start              comando que se ejecuta al hacer `run` (el programa que arranca el contenedor);
+#                      vacío o ausente = una shell bash. Debe existir en la imagen (software activo).
+#   network            red del contenedor en `run` (--network). `host` comparte la red del anfitrión:
+#                      los puertos que abra un programa dentro (p. ej. el login de Bob Shell, que
+#                      escucha en un puerto aleatorio) quedan accesibles desde el navegador del
+#                      anfitrión. Vacío = red por defecto de Docker (aislada, sin puertos publicados).
+#   env                variables de entorno globales (ENV) de la imagen
+#   software           lista ORDENADA de software a instalar; el orden del archivo es el orden del build.
+#                      Cada software es una etapa del Dockerfile (FROM <anterior> AS <nombre>).
+#                      Pon arriba lo más estable: Docker reutiliza la caché hasta el primer cambio.
+#
+# Claves de cada software:
+#   description  texto informativo
+#   enabled      true | false (por defecto true). También: ./tool-ide.sh enable|disable <software>
+#   vars         variables de build (ARG), solo dentro de este software: ${NOMBRE}
+#   env          variables de entorno (ENV) que quedan en la imagen
+#   install      lista de comandos; cada uno es un RUN, en orden y sin interacción
+#   persist      carpetas del contenedor que se conservan en el anfitrión (solo se usan en `run`)
+#
+# En los comandos de install están disponibles:
+#   ${ARCH}      x86_64 | arm64     (nombre usado por neovim, lazygit...)
+#   ${ARCH_DEB}  amd64  | arm64     (nombre usado por Debian/Ubuntu, Go...)
+#
+# persist: cada ruta se guarda en .tool-ide/data/<software>/<ruta sin "/" inicial y con "/" -> "_">
+#   y se monta en esa ruta del contenedor al hacer `run`. Una ruta = una carpeta.
+#   Debe ser una carpeta absoluta (no un archivo) y no puede estar bajo /opt, /usr ni /workspace.
+#   Un montaje oculta lo que la imagen tenga en esa ruta: úsalo para datos y configuración del
+#   usuario, nunca para carpetas de instalación.
+#
+# Formato (subconjunto de YAML):
+#   - Comentarios solo en líneas completas que empiezan con # (no al final de una línea).
+#   - Cada comando de install va en UNA línea; encadena con && si lo necesitas.
+#   - Los comandos corren con bash -euo pipefail: un fallo dentro de un pipe (curl | tar)
+#     detiene el build. La imagen base debe traer bash.
+
+# ── Configuración general ─────────────────────────────────────────────────────
+# Nombre del proyecto; lo escribe `init` a partir del nombre de la carpeta.
+name: ""
+# Imagen base de la que parte el build (debe traer bash y usar apt: Ubuntu/Debian).
+base_image: ubuntu:24.04
+# Programa que arranca `run`. Debe pertenecer a un software activo.
+start: herdr
+# Red del contenedor: host comparte la red del anfitrión (necesario para logins con navegador).
+network: host
+
+# Variables de entorno globales (ENV) de la imagen.
+env:
+  LANG: C.UTF-8
+  EDITOR: nvim
+  DEBIAN_FRONTEND: noninteractive
+
+# ── Software ──────────────────────────────────────────────────────────────────
+# Lista ordenada: el orden del archivo es el orden del build. Lo más estable arriba.
+software:
+  # ── Sistema base ────────────────────────────────────────────────────────────
+  core:
+    # Paquetes mínimos que usan casi todos los demás (curl, git, compiladores, ripgrep...).
+    description: Paquetes base del sistema
+    # Un RUN por comando, en orden. Sin versiones fijas: apt instala lo vigente de Ubuntu.
+    install:
+      - apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git build-essential unzip xz-utils less ripgrep fd-find && rm -rf /var/lib/apt/lists/*
+
+  # ── Herramientas de terminal ────────────────────────────────────────────────
+  lazygit:
+    description: Interfaz de terminal para git
+    # VERSION: cambiarla y ejecutar `update` reconstruye solo esta etapa y las siguientes.
+    vars:
+      VERSION: 0.68.0
+    # ARCH (x86_64 | arm64) la define tool-ide según la máquina que construye la imagen.
+    install:
+      - curl -fsSL "https://github.com/jesseduffield/lazygit/releases/download/v${VERSION}/lazygit_${VERSION}_linux_${ARCH}.tar.gz" | tar -xz -C /usr/local/bin lazygit
+    # Configuración y estado de lazygit: se conservan en data/ del anfitrión.
+    persist:
+      - /home/dev/.config/lazygit
+      - /home/dev/.local/state/lazygit
+
+  herdr:
+    description: herdr
+    # INSTALL_URL: script oficial de instalación (se usa solo durante el build).
+    vars:
+      INSTALL_URL: https://herdr.dev/install.sh
+    # ENV que queda en la imagen: ubicación del socket de herdr dentro del contenedor.
+    env:
+      HERDR_SOCKET_PATH: /tmp/herdr.sock
+    # El segundo comando falla el build si herdr no quedó en el PATH.
+    install:
+      - curl -fsSL ${INSTALL_URL} | HERDR_INSTALL_DIR=/usr/local/bin sh
+      - command -v herdr
+    persist:
+      - /home/dev/.config/herdr
+
+  neovim:
+    description: Editor neovim
+    # Desactivado: actívalo con `./tool-ide.sh enable neovim` (EDITOR ya apunta a nvim).
+    enabled: false
+    vars:
+      VERSION: 0.13.0
+    # Se instala en /opt/nvim y se enlaza en /usr/local/bin (por eso /opt no se puede persistir).
+    install:
+      - mkdir -p /opt/nvim && curl -fsSL "https://github.com/neovim/neovim/releases/download/v${VERSION}/nvim-linux-${ARCH}.tar.gz" | tar -xz --strip-components=1 -C /opt/nvim
+      - ln -sf /opt/nvim/bin/nvim /usr/local/bin/nvim
+    # Configuración, plugins y estado del editor.
+    persist:
+      - /home/dev/.config/nvim
+      - /home/dev/.local/share/nvim
+      - /home/dev/.local/state/nvim
+
+  # ── Lenguajes y runtimes ────────────────────────────────────────────────────
+  python:
+    description: Python 3
+    # `python` se enlaza a python3 para que ambos nombres funcionen.
+    install:
+      - apt-get update && apt-get install -y --no-install-recommends python3 python3-pip python3-venv && ln -sf /usr/bin/python3 /usr/local/bin/python && rm -rf /var/lib/apt/lists/*
+    # Caché de pip: acelera reinstalaciones entre ejecuciones del contenedor.
+    persist:
+      - /home/dev/.cache/pip
+
+  node:
+    description: Node.js
+    # MAJOR: versión mayor de Node. Los CLI de IA de abajo requieren Node 20+ (Bob Shell, 22.15+).
+    vars:
+      MAJOR: 22
+    install:
+      - curl -fsSL https://deb.nodesource.com/setup_${MAJOR}.x | bash -
+      - apt-get install -y --no-install-recommends nodejs && rm -rf /var/lib/apt/lists/*
+    # Caché de npm.
+    persist:
+      - /home/dev/.npm
+
+  java:
+    description: Java (opcional)
+    # Desactivado: actívalo con `./tool-ide.sh enable java`.
+    enabled: false
+    # PACKAGE: paquete de apt (p. ej. openjdk-17-jdk).
+    vars:
+      PACKAGE: openjdk-21-jdk
+    install:
+      - apt-get update && apt-get install -y --no-install-recommends ${PACKAGE} && rm -rf /var/lib/apt/lists/*
+    # Repositorio local de Maven.
+    persist:
+      - /home/dev/.m2
+
+  go:
+    description: Go (opcional)
+    # Desactivado: actívalo con `./tool-ide.sh enable go`.
+    enabled: false
+    vars:
+      VERSION: 1.27.5
+    # Go y sus binarios (go install) quedan en el PATH de la imagen.
+    env:
+      PATH: /usr/local/go/bin:/home/dev/go/bin:${PATH}
+    # ARCH_DEB (amd64 | arm64) es el nombre de arquitectura que usa Go.
+    install:
+      - curl -fsSL "https://go.dev/dl/go${VERSION}.linux-${ARCH_DEB}.tar.gz" | tar -xz -C /usr/local
+    persist:
+      - /home/dev/go
+
+  # ── CLI de IA (todos desactivados) ──────────────────────────────────────────
+  # Asistentes de código para la terminal. Van DESPUÉS de `node` porque se instalan con npm.
+  # Para usar uno: `./tool-ide.sh enable <nombre>`; luego `./tool-ide.sh run` y ejecuta su comando.
+  # El login abre el navegador del anfitrión (por eso `network: host`). No escribas API keys aquí:
+  # quedarían en texto plano dentro de la imagen.
+  claude:
+    # Claude Code (Anthropic). Comando: claude. Login: `claude` y seguir el flujo del navegador.
+    description: CLI de IA - Claude Code (Anthropic)
+    enabled: false
+    # VERSION: fija la versión de npm; para actualizar, cámbiala y ejecuta `update`.
+    vars:
+      VERSION: 2.1.351
+    install:
+      - npm install -g @anthropic-ai/claude-code@${VERSION}
+      - command -v claude
+    # Configuración y sesión en ~/.claude (el archivo ~/.claude.json no se puede persistir: es un archivo).
+    persist:
+      - /home/dev/.claude
+
+  codex:
+    # Codex CLI (OpenAI, modelos GPT). Comando: codex. Login: `codex login`.
+    description: CLI de IA - Codex CLI (OpenAI GPT)
+    enabled: false
+    vars:
+      VERSION: 0.178.0
+    install:
+      - npm install -g @openai/codex@${VERSION}
+      - command -v codex
+    # Configuración y credenciales en ~/.codex.
+    persist:
+      - /home/dev/.codex
+
+  gemini:
+    # Gemini CLI (Google). Comando: gemini. Login con cuenta de Google al primer arranque.
+    description: CLI de IA - Gemini CLI (Google)
+    enabled: false
+    vars:
+      VERSION: 0.74.0
+    install:
+      - npm install -g @google/gemini-cli@${VERSION}
+      - command -v gemini
+    # Configuración, sesión e historial en ~/.gemini.
+    persist:
+      - /home/dev/.gemini
+
+  copilot:
+    # GitHub Copilot CLI. Comando: copilot. Login: `/login` dentro del CLI (requiere suscripción).
+    description: CLI de IA - GitHub Copilot CLI
+    enabled: false
+    vars:
+      VERSION: 1.0.128
+    install:
+      - npm install -g @github/copilot@${VERSION}
+      - command -v copilot
+    # Configuración y sesión en ~/.copilot.
+    persist:
+      - /home/dev/.copilot
+
+  bob-shell:
+    # Bob Shell (IBM Bob). Comando: bob. Requiere Node 22.15+. Login: `bob chat` (abre el navegador).
+    description: CLI de IA - Bob Shell (IBM Bob)
+    enabled: false
+    # VERSION formato X.Y.Z; sin --version el instalador toma la última publicada.
+    vars:
+      VERSION: 2.1.0
+    # --pm npm evita que el instalador pregunte el gestor de paquetes (el build no es interactivo).
+    install:
+      - curl -fsSL https://bob.ibm.com/download/bobshell.sh | bash -s -- --pm npm --version ${VERSION}
+      - command -v bob
+    # Configuración en ~/.bob (settings/settings.json).
+    persist:
+      - /home/dev/.bob
+
+  # Para agregar una herramienta nueva, añade otro bloque al final. Ejemplo:
+  #
+  # jq:
+  #   description: Procesador de JSON
+  #   install:
+  #     - apt-get update && apt-get install -y --no-install-recommends jq && rm -rf /var/lib/apt/lists/*
